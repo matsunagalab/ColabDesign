@@ -17,6 +17,7 @@
 The structure generation code is in 'folding.py'.
 """
 import functools
+import os
 from colabdesign.af.alphafold.common import residue_constants
 from colabdesign.af.alphafold.model import all_atom
 from colabdesign.af.alphafold.model import common_modules
@@ -41,6 +42,30 @@ def apply_dropout(*, tensor, safe_key, rate, broadcast_dim=None):
   keep_rate = 1.0 - rate
   keep = jax.random.bernoulli(safe_key.get(), keep_rate, shape=shape)
   return keep * tensor / keep_rate
+
+FINE_REMAT = os.environ.get("COLABDESIGN_FINE_REMAT", "0") == "1"
+
+def fine_remat_wrapper(module,
+                       input_act,
+                       mask,
+                       safe_key,
+                       global_config,
+                       use_dropout,
+                       output_act=None,
+                       **kwargs):
+  """dropout_wrapper と同じだが、本体を remat で包む（fine-grained checkpointing）。
+
+  COLABDESIGN_FINE_REMAT=1 のときのみ有効。数値は dropout_wrapper と完全一致する
+  （remat は計算の再実行であり、rng は safe_key が明示渡しのため不変）。
+  """
+  def f(input_act, mask, safe_key):
+    return dropout_wrapper(module, input_act, mask, safe_key,
+                           global_config, use_dropout,
+                           output_act=output_act, **kwargs)
+  if FINE_REMAT:
+    return hk.remat(f)(input_act, mask, safe_key)
+  return f(input_act, mask, safe_key)
+
 
 def dropout_wrapper(module,
                     input_act,
@@ -1286,14 +1311,14 @@ class EvoformerIteration(hk.Module):
         num_output_channel=int(pair_act.shape[-1]),
         name='outer_product_mean')
     if c.outer_product_mean.first:
-      pair_act = dropout_wrapper_fn(
+      pair_act = fine_remat_wrapper(
           outer_module,
           msa_act,
           msa_mask,
           safe_key=next(sub_keys),
           output_act=pair_act)
 
-    msa_act = dropout_wrapper_fn(
+    msa_act = fine_remat_wrapper(
         MSARowAttentionWithPairBias(
             c.msa_row_attention_with_pair_bias, gc,
             name='msa_row_attention_with_pair_bias'),
@@ -1308,53 +1333,53 @@ class EvoformerIteration(hk.Module):
     else:
       attn_mod = MSAColumnGlobalAttention(
           c.msa_column_attention, gc, name='msa_column_global_attention')
-    msa_act = dropout_wrapper_fn(
+    msa_act = fine_remat_wrapper(
         attn_mod,
         msa_act,
         msa_mask,
         safe_key=next(sub_keys))
 
-    msa_act = dropout_wrapper_fn(
+    msa_act = fine_remat_wrapper(
         Transition(c.msa_transition, gc, name='msa_transition'),
         msa_act,
         msa_mask,
         safe_key=next(sub_keys))
 
     if not c.outer_product_mean.first:
-      pair_act = dropout_wrapper_fn(
+      pair_act = fine_remat_wrapper(
           outer_module,
           msa_act,
           msa_mask,
           safe_key=next(sub_keys),
           output_act=pair_act)
 
-    pair_act = dropout_wrapper_fn(
+    pair_act = fine_remat_wrapper(
         TriangleMultiplication(c.triangle_multiplication_outgoing, gc,
                                name='triangle_multiplication_outgoing'),
         pair_act,
         pair_mask,
         safe_key=next(sub_keys))
-    pair_act = dropout_wrapper_fn(
+    pair_act = fine_remat_wrapper(
         TriangleMultiplication(c.triangle_multiplication_incoming, gc,
                                name='triangle_multiplication_incoming'),
         pair_act,
         pair_mask,
         safe_key=next(sub_keys))
 
-    pair_act = dropout_wrapper_fn(
+    pair_act = fine_remat_wrapper(
         TriangleAttention(c.triangle_attention_starting_node, gc,
                           name='triangle_attention_starting_node'),
         pair_act,
         pair_mask,
         safe_key=next(sub_keys))
-    pair_act = dropout_wrapper_fn(
+    pair_act = fine_remat_wrapper(
         TriangleAttention(c.triangle_attention_ending_node, gc,
                           name='triangle_attention_ending_node'),
         pair_act,
         pair_mask,
         safe_key=next(sub_keys))
 
-    pair_act = dropout_wrapper_fn(
+    pair_act = fine_remat_wrapper(
         Transition(c.pair_transition, gc, name='pair_transition'),
         pair_act,
         pair_mask,
