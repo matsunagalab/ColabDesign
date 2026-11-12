@@ -1304,6 +1304,11 @@ class EvoformerIteration(hk.Module):
         global_config=gc,
         use_dropout=use_dropout)
 
+    fine_remat_fn = functools.partial(
+        fine_remat_wrapper,
+        global_config=gc,
+        use_dropout=use_dropout)
+
     safe_key, *sub_keys = safe_key.split(10)
     sub_keys = iter(sub_keys)
 
@@ -1313,14 +1318,14 @@ class EvoformerIteration(hk.Module):
         num_output_channel=int(pair_act.shape[-1]),
         name='outer_product_mean')
     if c.outer_product_mean.first:
-      pair_act = fine_remat_wrapper(
+      pair_act = fine_remat_fn(
           outer_module,
           msa_act,
           msa_mask,
           safe_key=next(sub_keys),
           output_act=pair_act)
 
-    msa_act = fine_remat_wrapper(
+    msa_act = fine_remat_fn(
         MSARowAttentionWithPairBias(
             c.msa_row_attention_with_pair_bias, gc,
             name='msa_row_attention_with_pair_bias'),
@@ -1335,53 +1340,53 @@ class EvoformerIteration(hk.Module):
     else:
       attn_mod = MSAColumnGlobalAttention(
           c.msa_column_attention, gc, name='msa_column_global_attention')
-    msa_act = fine_remat_wrapper(
+    msa_act = fine_remat_fn(
         attn_mod,
         msa_act,
         msa_mask,
         safe_key=next(sub_keys))
 
-    msa_act = fine_remat_wrapper(
+    msa_act = fine_remat_fn(
         Transition(c.msa_transition, gc, name='msa_transition'),
         msa_act,
         msa_mask,
         safe_key=next(sub_keys))
 
     if not c.outer_product_mean.first:
-      pair_act = fine_remat_wrapper(
+      pair_act = fine_remat_fn(
           outer_module,
           msa_act,
           msa_mask,
           safe_key=next(sub_keys),
           output_act=pair_act)
 
-    pair_act = fine_remat_wrapper(
+    pair_act = fine_remat_fn(
         TriangleMultiplication(c.triangle_multiplication_outgoing, gc,
                                name='triangle_multiplication_outgoing'),
         pair_act,
         pair_mask,
         safe_key=next(sub_keys))
-    pair_act = fine_remat_wrapper(
+    pair_act = fine_remat_fn(
         TriangleMultiplication(c.triangle_multiplication_incoming, gc,
                                name='triangle_multiplication_incoming'),
         pair_act,
         pair_mask,
         safe_key=next(sub_keys))
 
-    pair_act = fine_remat_wrapper(
+    pair_act = fine_remat_fn(
         TriangleAttention(c.triangle_attention_starting_node, gc,
                           name='triangle_attention_starting_node'),
         pair_act,
         pair_mask,
         safe_key=next(sub_keys))
-    pair_act = fine_remat_wrapper(
+    pair_act = fine_remat_fn(
         TriangleAttention(c.triangle_attention_ending_node, gc,
                           name='triangle_attention_ending_node'),
         pair_act,
         pair_mask,
         safe_key=next(sub_keys))
 
-    pair_act = fine_remat_wrapper(
+    pair_act = fine_remat_fn(
         Transition(c.pair_transition, gc, name='pair_transition'),
         pair_act,
         pair_mask,
