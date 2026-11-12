@@ -58,13 +58,15 @@ def fine_remat_wrapper(module,
   COLABDESIGN_FINE_REMAT=1 のときのみ有効。数値は dropout_wrapper と完全一致する
   （remat は計算の再実行であり、rng は safe_key が明示渡しのため不変）。
   """
-  def f(input_act, mask, safe_key):
-    return dropout_wrapper(module, input_act, mask, safe_key,
+  def f(input_act_kw, mask_kw, safe_key_kw):
+    return dropout_wrapper(module, input_act_kw, mask_kw, safe_key_kw,
                            global_config, use_dropout,
                            output_act=output_act, **kwargs)
   if FINE_REMAT:
     return hk.remat(f)(input_act, mask, safe_key)
-  return f(input_act, mask, safe_key)
+  return dropout_wrapper(module, input_act, mask, safe_key,
+                         global_config, use_dropout,
+                         output_act=output_act, **kwargs)
 
 
 def dropout_wrapper(module,
