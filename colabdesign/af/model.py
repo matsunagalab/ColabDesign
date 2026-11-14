@@ -1,4 +1,5 @@
 import os
+from colabdesign.af.distributed import model_jit
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -241,5 +242,5 @@ class mk_af_model(design_model, _af_inputs, _af_loss, _af_prep, _af_design, _af_
       loss = sum([v * w[k] if k in w else v for k,v in aux["losses"].items()])
       return loss, aux
     
-    return {"grad_fn":jax.jit(jax.value_and_grad(_model, has_aux=True, argnums=0)),
-            "fn":jax.jit(_model), "runner":runner}
+    return {"grad_fn":model_jit(jax.value_and_grad(_model, has_aux=True, argnums=0)),
+            "fn":model_jit(_model), "runner":runner}

@@ -17,6 +17,7 @@
 The structure generation code is in 'folding.py'.
 """
 import functools
+from colabdesign.af.distributed import shard
 from colabdesign.af.alphafold.common import residue_constants
 from colabdesign.af.alphafold.model import all_atom
 from colabdesign.af.alphafold.model import common_modules
@@ -71,8 +72,9 @@ def dropout_wrapper(module,
                            broadcast_dim=broadcast_dim)
 
   new_act = output_act + residual
-
-  return new_act
+  # Residuals stay partitioned across blocks, including reverse mode.
+  axis = 1 if module.name.startswith("msa_") else 0
+  return shard(new_act, axis)
 
 
 def create_extra_msa_feature(batch):
@@ -364,6 +366,8 @@ class Attention(hk.Module):
     # patch for jax > 0.3.25
     logits = jnp.clip(logits,-1e8,1e8)
 
+    # Batch sharding keeps the complete key/softmax axis on each shard.
+    logits = shard(logits, 0)
     weights = jax.nn.softmax(logits)
     weighted_avg = jnp.einsum('bhqk,bkhc->bqhc', weights, v)
 
@@ -707,6 +711,10 @@ class TriangleAttention(hk.Module):
     if c.orientation == 'per_column':
       pair_act = jnp.swapaxes(pair_act, -2, -3)
       pair_mask = jnp.swapaxes(pair_mask, -1, -2)
+
+    # Partition independent attention batches AFTER orientation swap.
+    pair_act = shard(pair_act, 0)
+    pair_mask = shard(pair_mask, 0)
 
     bias = (1e9 * (pair_mask - 1.))[:, None, None, :]
     assert len(bias.shape) == 4
@@ -1265,7 +1273,8 @@ class EvoformerIteration(hk.Module):
     c = self.config
     gc = self.global_config
 
-    msa_act, pair_act = activations['msa'], activations['pair']
+    msa_act = shard(activations["msa"], 1)
+    pair_act = shard(activations["pair"], 0)
 
     if safe_key is None:
       safe_key = prng.SafeKey(hk.next_rng_key())

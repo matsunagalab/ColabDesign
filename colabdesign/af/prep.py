@@ -1,4 +1,5 @@
 import jax
+from colabdesign.af.distributed import enabled
 import jax.numpy as jnp
 import numpy as np
 import re
@@ -27,7 +28,7 @@ class _af_prep:
     if not hasattr(self,"_model") or self._cfg != self._model["runner"].config:
       self._cfg.model.global_config.subbatch_size = None
       self._model = self._get_model(self._cfg)
-      if sum(self._lengths) > 384:
+      if sum(self._lengths) > 384 and not enabled():
         self._cfg.model.global_config.subbatch_size = 4
         self._model["fn"] = self._get_model(self._cfg)["fn"]
 
