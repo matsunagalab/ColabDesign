@@ -4,11 +4,17 @@ Residue counts need not divide device count: uneven *internal* constraints
 are padded by XLA, whereas public inputs/outputs have replicated layouts.
 No real/padded residues are added to the biological model or its loss.
 """
+import os
 import jax
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 
 _mesh = None
+
+# A/B switch: restore the original collective layout (batch-partitioned MSA
+# row-attention logits, chunked OuterProductMean, unconstrained triangle
+# multiplication). Results are numerically equivalent; only speed differs.
+LEGACY_LAYOUT = os.environ.get('COLABDESIGN_DIST_LEGACY_LAYOUT', '0') == '1'
 
 def configure(devices):
     global _mesh

@@ -17,6 +17,7 @@
 The structure generation code is in 'folding.py'.
 """
 import functools
+from colabdesign.af import distributed
 from colabdesign.af.distributed import shard
 from colabdesign.af.alphafold.common import residue_constants
 from colabdesign.af.alphafold.model import all_atom
@@ -320,6 +321,7 @@ class Attention(hk.Module):
     self.config = config
     self.global_config = global_config
     self.output_dim = output_dim
+    self.shard_axis = 0
 
   def __call__(self, q_data, m_data, bias, nonbatched_bias=None):
     """Builds Attention module.
@@ -367,7 +369,7 @@ class Attention(hk.Module):
     logits = jnp.clip(logits,-1e8,1e8)
 
     # Batch sharding keeps the complete key/softmax axis on each shard.
-    logits = shard(logits, 0)
+    logits = shard(logits, self.shard_axis)
     weights = jax.nn.softmax(logits)
     weighted_avg = jnp.einsum('bhqk,bkhc->bqhc', weights, v)
 
@@ -561,6 +563,9 @@ class MSARowAttentionWithPairBias(hk.Module):
 
     attn_mod = Attention(
         c, self.global_config, msa_act.shape[-1])
+    # Queries are residues here: partitioning the batch (N_seq, 1 in design)
+    # would re-lay out the pair bias and logits on every call.
+    attn_mod.shard_axis = 0 if distributed.LEGACY_LAYOUT else 2
     msa_act = mapping.inference_subbatch(
         attn_mod,
         self.global_config.subbatch_size,
@@ -930,6 +935,16 @@ def _layer_norm(axis=-1, name='layer_norm'):
       param_axis=axis,
       name=name)
 
+def _triangle_einsum(equation, left, right):
+  """Triangle-multiplication product with its output kept row-partitioned.
+
+  Without the constraint XLA partitions the product along another axis and
+  re-lays it out (extra all-gather / all-to-all in both directions).
+  """
+  act = jnp.einsum(equation, left, right)
+  return act if distributed.LEGACY_LAYOUT else shard(act, 0)
+
+
 class TriangleMultiplication(hk.Module):
   """Triangle multiplication layer ("outgoing" or "incoming").
   Jumper et al. (2021) Suppl. Alg. 11 "TriangleMultiplicationOutgoing"
@@ -998,7 +1013,7 @@ class TriangleMultiplication(hk.Module):
     # For the "outgoing" edges, a = left_proj_act and b = right_proj_act
     # For the "incoming" edges, it's swapped:
     #   b = left_proj_act and a = right_proj_act
-    act = jnp.einsum(c.equation, left_proj_act, right_proj_act)
+    act = _triangle_einsum(c.equation, left_proj_act, right_proj_act)
 
     act = common_modules.LayerNorm(
         axis=[-1],
@@ -1047,7 +1062,7 @@ class TriangleMultiplication(hk.Module):
 
     left_proj_act = proj_act[:, :, :c.num_intermediate_channel]
     right_proj_act = proj_act[:, :, c.num_intermediate_channel:]
-    act = jnp.einsum(c.equation, left_proj_act, right_proj_act)
+    act = _triangle_einsum(c.equation, left_proj_act, right_proj_act)
 
     act = _layer_norm(axis=-1, name='center_norm')(act)
 
@@ -1177,14 +1192,20 @@ class OuterProductMean(hk.Module):
       act = jnp.einsum('dceb,cef->dbf', act, output_w) + output_b
       return jnp.transpose(act, [1, 0, 2])
 
-    act = mapping.inference_subbatch(
-        compute_chunk,
-        c.chunk_size,
-        batched_args=[left_act],
-        nonbatched_args=[],
-        low_memory=True,
-        input_subbatch_dim=1,
-        output_subbatch_dim=0)
+    if distributed.enabled() and not distributed.LEGACY_LAYOUT:
+      # The chunk loop assembles a replicated [N_res, N_res, c] buffer, which
+      # all-gathers the whole pair update. Computing it directly keeps the
+      # output partitioned along the first residue axis.
+      act = shard(compute_chunk(shard(left_act, 1)), 0)
+    else:
+      act = mapping.inference_subbatch(
+          compute_chunk,
+          c.chunk_size,
+          batched_args=[left_act],
+          nonbatched_args=[],
+          low_memory=True,
+          input_subbatch_dim=1,
+          output_subbatch_dim=0)
 
     epsilon = 1e-3
     norm = jnp.einsum('abc,adc->bdc', mask, mask)
