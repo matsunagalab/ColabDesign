@@ -1294,6 +1294,10 @@ class EvoformerIteration(hk.Module):
 
     msa_act, pair_act = activations['msa'], activations['pair']
 
+    # multi-GPU: pair 活性化を残基軸で分割に制約（COLABDESIGN_SHARD=1 時のみ）
+    from colabdesign.sharding_utils import constrain_pair
+    pair_act = constrain_pair(pair_act)
+
     if safe_key is None:
       safe_key = prng.SafeKey(hk.next_rng_key())
 

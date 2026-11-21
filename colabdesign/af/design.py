@@ -136,10 +136,21 @@ class _af_design:
     '''single pass through the model'''
     self._inputs["opt"] = self.opt
     flags  = [self._params, model_params, self._inputs, self.key()]
+    # multi-GPU (GSPMD): 全入力をホスト経由でレプリカ配置にステージング
+    # （floyd の GPU 間直接コピーは破損するため P2P を回避する。2026-11-12 検証済み）
+    from colabdesign import sharding_utils as _shard
+    if _shard.enabled:
+      flags = [_shard.stage_rep(f) for f in flags]
     if backprop:
       (loss, aux), grad = self._model["grad_fn"](*flags)
+      if _shard.enabled:
+        # loss/grad はホストへ出してから optimizer・更新に渡す（単一デバイス側を安全に）
+        loss = float(loss)
+        grad = jax.device_get(grad)
     else:
       loss, aux = self._model["fn"](*flags)
+      if _shard.enabled:
+        loss = float(loss)
       grad = jax.tree_util.tree_map(np.zeros_like, self._params)
     aux.update({"loss":loss,"grad":grad})
     return aux

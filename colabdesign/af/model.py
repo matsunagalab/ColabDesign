@@ -241,5 +241,13 @@ class mk_af_model(design_model, _af_inputs, _af_loss, _af_prep, _af_design, _af_
       loss = sum([v * w[k] if k in w else v for k,v in aux["losses"].items()])
       return loss, aux
     
-    return {"grad_fn":jax.jit(jax.value_and_grad(_model, has_aux=True, argnums=0)),
-            "fn":jax.jit(_model), "runner":runner}
+    # multi-GPU (GSPMD): 入力を全でレプリカ配置に指定（COLABDESIGN_SHARD=1 時のみ）
+    # 入力は design.py _single 側でホスト経由でステージ済み。pjit はスカラ等も
+    # レプリカ配置にしてくれる（片側GPUだけの定数 → P2P 読み破損を回避）
+    from colabdesign import sharding_utils as _shard
+    if _shard.enabled:
+      _kw = {"in_shardings": _shard.sh_rep}
+    else:
+      _kw = {}
+    return {"grad_fn":jax.jit(jax.value_and_grad(_model, has_aux=True, argnums=0), **_kw),
+            "fn":jax.jit(_model, **_kw), "runner":runner}
