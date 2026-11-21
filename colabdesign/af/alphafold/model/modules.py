@@ -1598,9 +1598,22 @@ class EmbeddingsAndEvoformer(hk.Module):
               safe_key=safe_subkey,
               use_dropout=batch["use_dropout"])
           return (evoformer_output, safe_key)
-        if gc.use_remat: evoformer_fn = hk.remat(evoformer_fn)
-        evoformer_stack = layer_stack.layer_stack(c.evoformer_num_block)(evoformer_fn)
-        evoformer_output, safe_key = evoformer_stack((evoformer_input, safe_key))
+        if gc.use_remat and not int(os.environ.get("COLABDESIGN_STACK_REMAT", "0")):
+          evoformer_fn = hk.remat(evoformer_fn)
+        evoformer_stack = layer_stack.layer_stack(
+            c.evoformer_num_block,
+            chunks=int(os.environ.get("COLABDESIGN_EVO_CHUNKS", "1")))(evoformer_fn)
+        if int(os.environ.get("COLABDESIGN_STACK_REMAT", "0")):
+          # coarse remat: checkpoint the WHOLE stack (per-block remat off).
+          # backward re-runs the full 48-block forward, then runs the backward
+          # scan. Different memory structure from per-block remat inside scan:
+          # no forward-recompute workspace inside the backward loop body.
+          def _stack_fn(act, sk):
+            out, sk2 = evoformer_stack((act, sk))
+            return out, sk2
+          evoformer_output, safe_key = hk.remat(_stack_fn)(evoformer_input, safe_key)
+        else:
+          evoformer_output, safe_key = evoformer_stack((evoformer_input, safe_key))
         msa_activations = evoformer_output['msa']
         pair_activations = evoformer_output['pair']
 

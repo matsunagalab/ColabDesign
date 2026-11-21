@@ -69,11 +69,19 @@ class _LayerStack(hk.Module):
   def __init__(self,
                count: int,
                unroll: int,
-               name: Optional[str] = None):
-    """Iterate a function `f` `count` times, with non-shared parameters."""
+               name: Optional[str] = None,
+               chunks: int = 1):
+    """Iterate a function `f` `count` times, with non-shared parameters.
+
+    chunks > 1: run the scan in `chunks` sequential scan segments.
+    This does not change the math or the parameter stack (still `count`
+    layers), but gives XLA separate memory-planning regions per segment,
+    which reduces the peak single-allocation size (floyd 10-chain OOM fix).
+    """
     super().__init__(name=name)
     self._count = count
     self._unroll = unroll
+    self._chunks = max(1, int(chunks))
 
   def __call__(self, x, *args_ys):
     count = self._count
@@ -149,12 +157,30 @@ class _LayerStack(hk.Module):
               out_x, z = self._call_wrapped(carry.x, *scanned.args_ys)
         return LayerStackCarry(x=out_x, rng=rng), z
 
-      carry = LayerStackCarry(x=x, rng=hk.maybe_next_rng_key())
-      scanned = LayerStackScanned(i=jnp.arange(count, dtype=jnp.int32),
-                                  args_ys=args_ys)
+      if self._chunks <= 1:
+        carry = LayerStackCarry(x=x, rng=hk.maybe_next_rng_key())
+        scanned = LayerStackScanned(i=jnp.arange(count, dtype=jnp.int32),
+                                    args_ys=args_ys)
 
-      carry, zs = hk.scan(
-          layer, carry, scanned, length=count, unroll=self._unroll)
+        carry, zs = hk.scan(
+            layer, carry, scanned, length=count, unroll=self._unroll)
+        return carry.x, zs
+
+      # chunked scan: sequential segments over global layer indices.
+      # rng is threaded through the carries, so the key sequence (and thus
+      # dropout masks) is identical to the unchunked scan.
+      assert count % self._chunks == 0, (
+          f'layer_stack chunks={self._chunks} must divide count={count}')
+      sub = count // self._chunks
+      carry = LayerStackCarry(x=x, rng=hk.maybe_next_rng_key())
+      zs = None
+      for k in range(self._chunks):
+        i0 = k * sub
+        scanned = LayerStackScanned(
+            i=jnp.arange(i0, i0 + sub, dtype=jnp.int32), args_ys=args_ys)
+        carry, zs_k = hk.scan(
+            layer, carry, scanned, length=sub, unroll=self._unroll)
+        zs = zs_k  # evoformer use: zs is None or per-segment state
       return carry.x, zs
 
   def _call_wrapped(self,
@@ -171,8 +197,9 @@ class _LayerStackNoState(_LayerStack):
                f: WrappedFn,
                count: int,
                unroll: int,
-               name: Optional[str] = None):
-    super().__init__(count=count, unroll=unroll, name=name)
+               name: Optional[str] = None,
+               chunks: int = 1):
+    super().__init__(count=count, unroll=unroll, name=name, chunks=chunks)
     _check_no_varargs(f)
     self._f = f
 
@@ -194,8 +221,9 @@ class _LayerStackWithState(_LayerStack):
                f: WrappedFn,
                count: int,
                unroll: int,
-               name: Optional[str] = None):
-    super().__init__(count=count, unroll=unroll, name=name)
+               name: Optional[str] = None,
+               chunks: int = 1):
+    super().__init__(count=count, unroll=unroll, name=name, chunks=chunks)
     self._f = f
 
   @hk.transparent
@@ -206,7 +234,8 @@ class _LayerStackWithState(_LayerStack):
 def layer_stack(num_layers: int,
                 with_state=False,
                 unroll: int = 1,
-                name: Optional[str] = None):
+                name: Optional[str] = None,
+                chunks: int = 1):
   """Utility to wrap a Haiku function and recursively apply it to an input.
 
   A function is valid if it uses only explicit position parameters, and
@@ -257,13 +286,13 @@ def layer_stack(num_layers: int,
         for ys in args:
           assert ys.shape[0] == num_layers
         return _LayerStackWithState(
-            f, num_layers, unroll=unroll, name=name)(x, *args)
+            f, num_layers, unroll=unroll, name=name, chunks=chunks)(x, *args)
     else:
       _check_no_varargs(f)
       @functools.wraps(f)
       def wrapped(*args):
         ret = _LayerStackNoState(
-            f, num_layers, unroll=unroll, name=name)(args, None)[0]
+            f, num_layers, unroll=unroll, name=name, chunks=chunks)(args, None)[0]
         if len(args) == 1:
           # If the function takes a single argument, we must also return a
           # single value, and not a tuple of length 1.
